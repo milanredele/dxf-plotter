@@ -1,0 +1,12 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Generated plotter output
+*.hpgl
+tiles/
+
+# macOS
+.DS_Store

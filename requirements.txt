@@ -1,0 +1,5 @@
+ezdxf>=1.4
+pyserial>=3.5
+# Optional, to stroke TEXT/MTEXT instead of skipping it:
+# matplotlib
+# fonttools
