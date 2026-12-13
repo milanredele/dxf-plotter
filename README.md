@@ -2,7 +2,7 @@
 
 `dxfplot7475.py` takes an AutoCAD DXF drawing, splits it across A3 or A4 sheets, and plots it on an **HP 7475A** pen plotter over a USB-to-serial adapter. By default the output is **exactly 1:1**: 1 mm in the drawing is 1 mm of ink.
 
-macOS can't drive the 7475A straight from AutoCAD. This script covers both steps, generating HP-GL and sending it over serial with proper buffer handshaking.
+macOS can't drive the 7475A straight from AutoCAD. This script covers both steps, generating HP-GL and sending it over serial with proper buffer handshaking. It runs on **macOS and Linux**.
 
 ```
 DXF -> paths -> bounding box -> pick scale -> flatten at that scale
@@ -21,6 +21,19 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+On Linux, you need two things first:
+
+```sh
+sudo apt install python3-venv          # Debian/Ubuntu; other distros ship venv with python3
+sudo usermod -aG dialout $USER         # serial port access (group is "uucp" on Arch); log out and in
+```
+
+Then plug in the adapter and check that it shows up:
+
+```sh
+python3 dxfplot7475.py --list-ports
+```
+
 To plot TEXT/MTEXT as strokes, also install `matplotlib` and `fonttools`. Without them, text entities are skipped and counted in the load report. You can also EXPLODE text to geometry in AutoCAD before exporting.
 
 ## Usage
@@ -36,7 +49,9 @@ python3 dxfplot7475.py drawing.dxf --paper A3 --dry-run -o tiles/
 python3 dxfplot7475.py --test-square --port /dev/cu.usbserial-XXXX
 
 # Plot for real (prompts you to load each sheet)
-python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/cu.usbserial-XXXX
+python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/cu.usbserial-XXXX   # macOS
+python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/ttyUSB0             # Linux
+python3 dxfplot7475.py drawing.dxf --paper A3 --port auto                     # the only USB adapter attached
 
 # Re-plot only some sheets
 python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/cu.usbserial-XXXX --only r1c2,r2c1
@@ -55,7 +70,8 @@ Sheets are named `rRcC` (row, column), and row 1 is the bottom of the drawing. B
 | Option | Default | Meaning |
 |---|---|---|
 | `--paper A3\|A4` | prompt | Sheet size |
-| `--port DEV` | none | Serial device; use `/dev/cu.*` on macOS |
+| `--port DEV` | none | Serial device: `/dev/cu.*` on macOS, `/dev/ttyUSB0` or `/dev/serial/by-id/...` on Linux, or `auto` |
+| `--list-ports` | | List serial ports, USB adapters first, and exit |
 | `--baud N` | 9600 | Must match the plotter's DIP switches |
 | `--pen N` | 1 | Carousel pen, 1–6 |
 | `--speed N` | plotter default | Pen speed in cm/s; slower gives cleaner lines on film |
@@ -84,6 +100,11 @@ Sheets are named `rRcC` (row, column), and row 1 is the bottom of the drawing. B
 ## Plotter and serial notes
 
 - **macOS:** use `/dev/cu.usbserial-*`, not `/dev/tty.*`. The tty device blocks while it waits for carrier detect.
+- **Linux:** the adapter shows up as `/dev/ttyUSB0` (FTDI, Prolific, CH340) or `/dev/ttyACM0`. The number can change when you replug, so the `/dev/serial/by-id/...` name that `--list-ports` shows is the stable one to use in scripts.
+  - *Permission denied:* add yourself to the group that owns the device (`dialout` on Debian/Ubuntu/Fedora, `uucp` on Arch), then log out and back in.
+  - *Adapter appears and disappears straight away:* brltty, a braille display daemon, has claimed it. This is common with CH340 adapters on Ubuntu. Run `sudo apt remove brltty` and replug.
+  - *Port busy right after plugging in:* ModemManager probes new serial devices for a few seconds. Wait and retry, or run `sudo systemctl stop ModemManager`.
+- **One program at a time:** the port is opened exclusively, so a second run or an open `screen`/`minicom` session fails cleanly instead of mixing bytes into the plot.
 - **Buffer:** the 7475A has a 1 KB buffer. Before each chunk the script asks how much space is free (`ESC.B`) and waits if there isn't enough. If the plotter doesn't answer, the script falls back to timed pacing. If output is then garbled, enable `--xonxoff` and set the DIP switches to match.
 - **Long polylines:** they're split into `PD` commands of at most 12 points each. A single command larger than the buffer could never be accepted, and the send would hang.
 - **Paper-size DIP switch:** if it's set wrong, the plotter can silently clip output. Run `--test-square` and measure the result.

@@ -19,8 +19,13 @@ Examples:
   # Write .hpgl files to disk without touching the plotter
   python3 dxfplot7475.py drawing.dxf --paper A3 --dry-run -o tiles/
 
-  # Plot for real
+  # Which serial ports look like a USB-serial adapter?
+  python3 dxfplot7475.py --list-ports
+
+  # Plot for real (macOS / Linux / let the script pick the only adapter)
   python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/cu.usbserial-A5XK3RJT
+  python3 dxfplot7475.py drawing.dxf --paper A3 --port /dev/ttyUSB0
+  python3 dxfplot7475.py drawing.dxf --paper A3 --port auto
 
   # Check the scale before wasting paper
   python3 dxfplot7475.py --test-square --port /dev/cu.usbserial-A5XK3RJT
@@ -33,6 +38,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import errno
 import math
 import os
 import sys
@@ -547,6 +553,120 @@ def test_square_hpgl(size_mm: float = 100.0, pen: int = 1) -> str:
 # Serial output with buffer handshaking
 # --------------------------------------------------------------------------
 
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+
+def _by_id_aliases() -> dict[str, str]:
+    """Linux: map /dev/ttyUSB0 -> /dev/serial/by-id/usb-FTDI_...-if00-port0.
+    The by-id name stays the same across replugging and reboots, unlike the
+    ttyUSBn number, so it is the better thing to put in a shell alias."""
+    out: dict[str, str] = {}
+    base = "/dev/serial/by-id"
+    if not os.path.isdir(base):
+        return out
+    for name in sorted(os.listdir(base)):
+        link = os.path.join(base, name)
+        out[os.path.realpath(link)] = link
+    return out
+
+
+def find_ports() -> list[tuple[str, str, bool]]:
+    """(device, description, is_usb) for every serial port, USB adapters first."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        sys.exit("pyserial is required:  pip3 install pyserial")
+    found: list[tuple[str, str, bool]] = []
+    for p in list_ports.comports():
+        dev = p.device
+        if IS_MAC:
+            # Always talk to the callout device; skip the built-in pseudo ports.
+            if dev.startswith("/dev/tty."):
+                dev = "/dev/cu." + dev[len("/dev/tty."):]
+            if "Bluetooth" in dev or "debug-console" in dev:
+                continue
+        is_usb = p.vid is not None
+        desc = p.description if p.description and p.description != "n/a" else ""
+        if is_usb:
+            desc += f"  [{p.vid:04x}:{p.pid:04x}]"
+        found.append((dev, desc.strip(), is_usb))
+    found.sort(key=lambda t: (not t[2], t[0]))
+    return found
+
+
+def no_adapter_hint() -> str:
+    if IS_LINUX:
+        return ("Check `dmesg | tail` after plugging the adapter in. If it shows "
+                "the device being attached and then disconnected, brltty has "
+                "claimed it (common with CH340/CH341 adapters): "
+                "`sudo apt remove brltty`, then replug.")
+    if IS_MAC:
+        return ("Prolific/CH340 adapters may need the vendor driver; FTDI works "
+                "out of the box. Check System Information > USB.")
+    return ""
+
+
+def list_ports_report() -> None:
+    ports = find_ports()
+    aliases = _by_id_aliases() if IS_LINUX else {}
+    if not ports:
+        print("No serial ports found.")
+        hint = no_adapter_hint()
+        if hint:
+            print(hint)
+        return
+    print("Serial ports (USB adapters marked *):")
+    for dev, desc, usb in ports:
+        print(f"  {'*' if usb else ' '} {dev:<24} {desc}")
+        if dev in aliases:
+            print(f"      stable name: {aliases[dev]}")
+
+
+def resolve_port(port: str) -> str:
+    """Turn 'auto' into the one USB-serial adapter present; pass anything else
+    through unchanged."""
+    if port.lower() != "auto":
+        return port
+    usb = [dev for dev, _desc, is_usb in find_ports() if is_usb]
+    if len(usb) == 1:
+        print(f"--port auto: using {usb[0]}")
+        return usb[0]
+    if not usb:
+        sys.exit("--port auto: no USB serial adapter found. " + no_adapter_hint())
+    sys.exit("--port auto: more than one USB serial adapter, pick one with "
+             "--port:\n  " + "\n  ".join(usb))
+
+
+def open_error_hint(port: str, err_no: int | None) -> str:
+    """Explain the usual reasons an open() fails, per platform."""
+    if err_no == errno.ENOENT:
+        return ("no such device. Run with --list-ports to see what is attached. "
+                + no_adapter_hint())
+    if err_no in (errno.EACCES, errno.EPERM):
+        if IS_LINUX:
+            group = "dialout"
+            try:
+                import grp
+                group = grp.getgrgid(os.stat(port).st_gid).gr_name
+            except (OSError, KeyError, ImportError):
+                pass
+            return (f"permission denied. Serial devices belong to the "
+                    f"'{group}' group. Add yourself once with\n"
+                    f"    sudo usermod -aG {group} $USER\n"
+                    f"then log out and back in (or run `newgrp {group}`).")
+        return "permission denied."
+    if err_no in (errno.EBUSY, errno.EAGAIN, errno.EWOULDBLOCK):
+        msg = ("the port is in use by another program (screen, minicom, a "
+               "second dxfplot7475 run).")
+        if IS_LINUX:
+            msg += (" ModemManager probes new USB-serial devices and can hold "
+                    "them for a few seconds; if this keeps happening, "
+                    "`sudo systemctl stop ModemManager` or wait and retry.")
+        return msg
+    return ""
+
+
 class Plotter:
     """Talks to the 7475A. The plotter has a ~1 KB buffer and no flow control
     you can rely on by default, so before every chunk we ask it how much room
@@ -559,14 +679,27 @@ class Plotter:
             import serial
         except ImportError:
             sys.exit("pyserial is required:  pip3 install pyserial")
-        if port.startswith("/dev/tty.") and sys.platform == "darwin":
+        if port.startswith("/dev/tty.") and IS_MAC:
             print("warning: on macOS use the /dev/cu.* device, not /dev/tty.* -- "
                   "the tty device blocks waiting for carrier detect.", file=sys.stderr)
-        self.ser = serial.Serial(
-            port=port, baudrate=baud, bytesize=8,
-            parity=serial.PARITY_NONE, stopbits=1,
-            xonxoff=xonxoff, rtscts=rtscts, timeout=2, write_timeout=30,
-        )
+        if port.startswith("/dev/cu.") and IS_LINUX:
+            sys.exit(f"{port} is a macOS device name. On Linux the adapter is "
+                     "usually /dev/ttyUSB0 or /dev/ttyACM0; see --list-ports.")
+        try:
+            self.ser = serial.Serial(
+                port=port, baudrate=baud, bytesize=8,
+                parity=serial.PARITY_NONE, stopbits=1,
+                xonxoff=xonxoff, rtscts=rtscts, timeout=2, write_timeout=30,
+                # POSIX: take an flock on the device so a second run (or a
+                # well-behaved terminal program) cannot interleave bytes.
+                exclusive=True if os.name == "posix" else None,
+            )
+        except serial.SerialException as e:
+            err_no = e.errno
+            if err_no is None and isinstance(e.__context__, OSError):
+                err_no = e.__context__.errno
+            hint = open_error_hint(port, err_no)
+            sys.exit(f"cannot open {port}: {hint or e}")
         self.verbose = verbose
         time.sleep(0.3)
         self.ser.reset_input_buffer()
@@ -763,7 +896,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("dxf", nargs="?", help="input DXF file")
     ap.add_argument("--paper", choices=["A3", "A4"],
                     help="sheet size (prompted if omitted)")
-    ap.add_argument("--port", help="serial device, e.g. /dev/cu.usbserial-XXXX")
+    ap.add_argument("--port",
+                    help="serial device: /dev/cu.usbserial-XXXX on macOS, "
+                         "/dev/ttyUSB0 or /dev/serial/by-id/... on Linux, or "
+                         "'auto' to use the only USB serial adapter attached")
+    ap.add_argument("--list-ports", action="store_true",
+                    help="list serial ports and exit")
     ap.add_argument("--baud", type=int, default=9600,
                     help="must match the plotter DIP switches (default 9600)")
     ap.add_argument("--pen", type=int, default=1, help="carousel pen 1-6 (default 1)")
@@ -804,6 +942,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rtscts", action="store_true",
                     help="hardware flow control (needs a full handshake cable)")
     args = ap.parse_args(argv)
+
+    if args.list_ports:
+        list_ports_report()
+        return 0
+    if args.port and not args.dry_run:
+        args.port = resolve_port(args.port)
 
     # --- calibration mode -------------------------------------------------
     if args.test_square:
