@@ -119,6 +119,21 @@ Each sheet has 10 mm corner ticks just inside the usable area. Trim to the ticks
 - **Extents are huge, or there are far too many sheets:** usually a few stray entities far from the real drawing, not a units problem. Find them in AutoCAD (QSELECT, or WBLOCK only what you need) and remove them.
 - **Pen moves but no ink, or the plotter ends up in the carousel holding a pen:** this is a mechanical pen-grab problem, not a serial one. Check the HP-GL for stray `SP` commands and test pen pickup from the front panel. Also check pen body compatibility, carousel seating, dried ink, and the claw spring.
 
+## Testing
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests use only the standard library on top of `requirements.txt`, and take about 20 seconds. They cover:
+
+- **Geometry and HP-GL:** clipping, tiling, scale parsing, `PD` commands of at most 12 points, no `SC`, everything inside the hard-clip area, and true 1:1. A 100 mm line in the DXF must come out as exactly 4000 plotter units.
+- **The whole script in dry-run mode** on a generated 2 × 2-sheet drawing.
+- **Port handling:** `--port auto`, `--list-ports`, and the open-error messages.
+- **Serial sending** to `tests/fakeplotter.py`, a simulated 7475A on a pseudo-terminal. It answers `ESC.B` from a 1 KB buffer that drains like a drawing pen and flags any overrun. The tests check that a full multi-sheet plot arrives byte-for-byte identical to the dry-run output without overflowing the buffer. They also check the timed-pacing fallback when `ESC.B` gets no answer, and that a busy port fails cleanly.
+
+The serial tests need a POSIX system (macOS or Linux) and are skipped elsewhere. No plotter is needed.
+
 ## Known issues
 
 - The `HARD_CLIP` values are slightly larger than the limits given in the service manual. With very small `--margin` values, this can cause silent clipping at the sheet edges.
